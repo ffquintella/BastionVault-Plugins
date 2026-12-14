@@ -1,0 +1,29 @@
+# BastionVault plugin manifest: rdp-agent (features/mcp-brokered-sessions.md §7,
+# S111, T138). The vault-side worker behind the MCP tool `bv_resource_rdp_act`.
+# One `write v2/rdp/act` invocation per call: NLA logon to the endpoint the
+# vault checked, the operator-confirmed actions, one raw screenshot.
+
+name        = "rdp-agent"
+version     = "0.1.0"
+plugin_type = "rdp-agent"
+runtime     = "process"
+abi_version = "1.4"
+
+# Filled in by the host on registration.
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+size   = 0
+
+description = "RDP worker for MCP agent sessions: logs on with NLA to the one endpoint the vault checked, applies the confirmed input actions and returns one raw screenshot; the password never leaves the server."
+
+[capabilities]
+# A logon takes seconds; the host keeps the process and multiplexes calls.
+long_lived      = true
+concurrent      = true
+# Each session holds a 1280x800 framebuffer: bound the in-flight calls.
+max_concurrent  = 8
+# resource_rdp_credential is caller-bound (ABI 1.4).
+caller_identity = true
+# resource_rdp_credential (grant `resource-credentials`, pinned to this block).
+resource_credentials = ["rdp"]
+# No storage, no audit or log host calls, no declared egress: the endpoint
+# comes from the vault, and the vault audits the call and the release.

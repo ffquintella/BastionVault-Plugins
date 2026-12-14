@@ -8,6 +8,7 @@ members = [
     "bastion-plugin-email",
     "bastion-plugin-self-accounts",
     "bastion-plugin-dbms-management",
+    "bastion-plugin-rdp-agent",
 ]
 
 [workspace.package]
@@ -21,6 +22,13 @@ authors = ["BastionVault contributors"]
 # repo is checked out as a submodule under `<host>/plugins-ext/`. For
 # standalone builds, set BASTION_PLUGIN_SDK_PATH or override [patch] in a
 # top-level workspace.
+
+# sspi (through IronRDP's connector, bastion-plugin-rdp-agent only): the
+# BastionVault fork the host workspace patches in for the hickory 0.26
+# security bump (RUSTSEC-2026-0118/-0119). Same branch as the root
+# Cargo.toml `[patch.crates-io]`; drop both together.
+[patch.crates-io]
+sspi = { git = "https://github.com/ffquintella/sspi-rs", branch = "fix-deps-0.24" }
 
 # WASM-friendly release profile applied to every workspace member.
 # `panic = "abort"` skips unwind tables; `opt-level = "s"` favours size

@@ -1,0 +1,69 @@
+[package]
+name = "bastion-plugin-rdp-agent"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The RDP worker behind the MCP tool bv_resource_rdp_act: one NLA logon per call, the confirmed actions, one raw screenshot. BastionVault process plugin (ABI 1.4). See features/mcp-brokered-sessions.md §7 (S111, T138)."
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "bastion-plugin-rdp-agent"
+path = "src/main.rs"
+
+[dependencies]
+# The process runner (ABI 1.4 multiplexed protocol, lifecycle messages) and
+# the raw host call `resource_rdp_credential` goes through.
+bastion-plugin-sdk = { path = "../../crates/bastion-plugin-sdk", features = ["process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# One RDP session per invocation runs on this runtime.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+
+# IronRDP from the desktop app's fork and branch (gui/src-tauri/Cargo.toml):
+# a git dependency, so it lives here and never in a root-workspace crate
+# (features/mcp-brokered-sessions.md §7.1). Client pieces only: no cliprdr,
+# dvc, rdpsnd or rdpdr, so no clipboard, drive, audio or RemoteApp channel.
+ironrdp = { git = "https://github.com/ffquintella/IronRDP", branch = "fix-deps-next2", default-features = false, features = ["core", "pdu", "connector", "session", "graphics"] }
+ironrdp-async = { git = "https://github.com/ffquintella/IronRDP", branch = "fix-deps-next2" }
+ironrdp-tokio = { git = "https://github.com/ffquintella/IronRDP", branch = "fix-deps-next2" }
+ironrdp-core = { git = "https://github.com/ffquintella/IronRDP", branch = "fix-deps-next2" }
+
+# The connector's sspi keeps its default `aws-lc-rs` provider on (via its
+# unused `network_client`), so aws-lc-sys is in this graph and cannot be cut
+# from here. The worker serves no KDC request (src/session.rs `NoNetwork`).
+# openssl-sys and native-tls stay out (`make test-rdp-agent` checks).
+#
+# TLS to the target on `ring`, with the worker's own pin verifier
+# (src/tls.rs), checked in the handshake and so before CredSSP.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# The leaf's SubjectPublicKey, which CredSSP binds to (ironrdp-tls' version).
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+# SHA-256 of the leaf for the pin; already linked by rustls' ring provider.
+ring = "0.17"
+# The released password and every frame live in zeroized buffers.
+zeroize = { version = "1", features = ["alloc"] }
+# The frame crosses the plugin protocol as base64 of zlib (RFC 1950); the
+# vault inflates with a hard one-frame bound. Already in this lock.
+miniz_oxide = "0.8"
+base64 = "0.22"
+
+[dev-dependencies]
+bastion-plugin-testkit = { path = "../../crates/bastion-plugin-testkit" }
+# plugin.toml is checked against the host's own manifest rules.
+bv_plugin_manifest = { path = "../../crates/bv-plugin-manifest" }
+toml = "1.1"
+# The end-to-end tests run a real NLA (CredSSP) RDP server from the same
+# IronRDP revision, on `ring`, inside the test process (tests/plugin.rs).
+ironrdp-server = { git = "https://github.com/ffquintella/IronRDP", branch = "fix-deps-next2", default-features = false, features = ["rustls-ring", "helper"] }
+async-trait = "0.1"
+# A throwaway server certificate for those tests, on ring.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[lints.rust]
+unsafe_code = "forbid"
