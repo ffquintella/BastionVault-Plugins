@@ -22,7 +22,8 @@ fn the_manifest_passes_the_hosts_rules() {
     let m: PluginManifest = toml::from_str(&text).unwrap();
     m.validate().unwrap();
     assert_eq!(m.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(m.abi_version, "1.4");
+    // 1.6: the Rustion SQL relay reply of `resource_sql_credential` (T598).
+    assert_eq!(m.abi_version, "1.6");
     let c = &m.capabilities;
     assert!(c.long_lived && c.concurrent && c.caller_identity && c.sql_gate && c.sql_console && c.audit_emit);
     assert_eq!(c.resource_credentials.len(), 1);

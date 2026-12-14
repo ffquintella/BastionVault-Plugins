@@ -291,3 +291,111 @@ fn the_seal_message_is_handled_and_acknowledged_on_the_multiplexed_protocol() {
     drop(tx);
     runner.join().unwrap();
 }
+
+// ── the Rustion SQL relay (ABI 1.6, features/sql-browser.md §6.6) ───────
+
+/// A relayed release: the session dials the relay listener, asks for TLS
+/// there before anything else, never contacts the database endpoint, sends
+/// the release its catalog, and its audit names the relay session; neither
+/// the ticket nor a password reaches a reply, the audit or a log.
+#[test]
+fn a_relayed_session_dials_the_relay_with_tls_and_never_the_database() {
+    use crate::host::RelayTarget;
+    use crate::profile::{Tls, TlsMode};
+    use crate::testutil::RELAY_TICKET;
+    use std::io::{Read, Write};
+
+    let db = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    db.set_nonblocking(true).unwrap();
+    let db_port = db.local_addr().unwrap().port();
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay_port = relay.local_addr().unwrap().port();
+    let first = std::thread::spawn(move || {
+        let (mut s, _) = relay.accept().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut req = [0u8; 8];
+        s.read_exact(&mut req).unwrap();
+        // Refuse TLS: a relay leg must then stop, never go on in plaintext.
+        s.write_all(b"N").unwrap();
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        (req, rest)
+    });
+
+    let p = Plugin::new();
+    let endpoint = format!("127.0.0.1:{db_port}");
+    let h = host_for(&["sql_select"], vec![local_profile("ro", &["sql_select"], db_port, "verify-full")], &endpoint);
+    h.set_config(loopback_config());
+    *h.relay.lock().unwrap() = Some(RelayTarget {
+        host: "127.0.0.1".into(),
+        port: relay_port,
+        // The instance's pinned certificate: no trust store involved.
+        tls: Tls {
+            mode: TlsMode::Pinned,
+            server_name: None,
+            ca_pem: Some(rcgen::generate_simple_self_signed(vec!["relay.internal".to_string()]).unwrap().cert.pem()),
+        },
+        session_id: "rs-1".into(),
+        bastion_id: "rt_1".into(),
+        recording_id: "rec_1".into(),
+    });
+    let (st, v, bytes) = open(&p, &h, json!({"resource": "db", "catalog": "reports"}));
+    assert_ne!(st, 0);
+    assert_eq!(code(&v), "connect_failed", "{v}");
+    let (req, rest) = first.join().unwrap();
+    assert_eq!(&req[4..8], &80_877_103u32.to_be_bytes(), "the relay leg starts with an SSLRequest");
+    assert!(rest.is_empty(), "nothing is sent after the relay refused TLS");
+    assert!(db.accept().is_err(), "the database endpoint is never dialled on a relayed session");
+    assert_eq!(h.catalogs.lock().unwrap().as_slice(), ["reports".to_string()]);
+
+    h.assert_no_leak(&bytes);
+    assert!(!String::from_utf8_lossy(&bytes).contains(RELAY_TICKET));
+    let audit = h.audit.lock().unwrap().clone();
+    assert!(!serde_json::to_string(&audit).unwrap().contains(RELAY_TICKET));
+    let failed = audit.iter().find(|e| e["event"] == "dbms.session.open").expect("the failed open is audited");
+    assert_eq!(failed["transport"], "rustion");
+    assert_eq!((failed["bastion_id"].as_str(), failed["rustion_session_id"].as_str()), (Some("rt_1"), Some("rs-1")));
+    assert_eq!(failed["recording_id"], "rec_1");
+    assert!(p.registry().is_empty());
+}
+
+/// The relay's dial profile: its listener and TLS, the session's ceiling;
+/// refused for Oracle, for a release naming another endpoint, and for a
+/// relay without a listener or TLS.
+#[test]
+fn the_relay_dial_profile_is_checked_before_anything_is_dialled() {
+    use crate::engine::Engine;
+    use crate::host::{Credential, RelayTarget};
+    use crate::profile::{Profile, Tls, TlsMode};
+    use crate::session::relay_dial_profile;
+
+    let p = Profile::parse(&local_profile("ro", &["sql_select"], 5432, "verify-full")).unwrap();
+    let relay = RelayTarget {
+        host: "relay.internal".into(),
+        port: 15432,
+        tls: Tls { mode: TlsMode::Pinned, server_name: None, ca_pem: Some("pem".into()) },
+        session_id: "rs-1".into(),
+        bastion_id: "rt_1".into(),
+        recording_id: "rec_1".into(),
+    };
+    let cred = |endpoint: &str| Credential {
+        secret_id: "s".into(),
+        endpoint: endpoint.into(),
+        username: "bv-ticket".into(),
+        password: zeroize::Zeroizing::new("tkt".into()),
+        relay: None,
+    };
+    let rp = relay_dial_profile(Engine::PostgreSql, &p, &cred(&p.endpoint), &relay).unwrap();
+    assert_eq!((rp.endpoint.as_str(), rp.host.as_str(), rp.port), ("relay.internal:15432", "relay.internal", 15432));
+    assert_eq!(rp.tls.mode, TlsMode::Pinned);
+    assert_eq!((rp.ceiling.clone(), rp.instance.clone()), (p.ceiling.clone(), None));
+
+    let code_of = |r: Result<Profile, crate::api::ApiError>| r.unwrap_err().code.to_string();
+    assert_eq!(code_of(relay_dial_profile(Engine::Oracle, &p, &cred(&p.endpoint), &relay)), "rustion_sql_unavailable");
+    assert_eq!(code_of(relay_dial_profile(Engine::MySql, &p, &cred("evil:5432"), &relay)), "endpoint_mismatch");
+    let plaintext =
+        RelayTarget { tls: Tls { mode: TlsMode::Disable, server_name: None, ca_pem: None }, ..relay.clone() };
+    assert_eq!(code_of(relay_dial_profile(Engine::MsSql, &p, &cred(&p.endpoint), &plaintext)), "rustion_sql_rejected");
+    let nowhere = RelayTarget { port: 0, ..relay };
+    assert_eq!(code_of(relay_dial_profile(Engine::MsSql, &p, &cred(&p.endpoint), &nowhere)), "rustion_sql_rejected");
+}

@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-plugin-testkit"
-version = "0.41.7"
+version = "0.41.8"
 dependencies = [
  "base64 0.23.1",
  "serde_json",
@@ -608,7 +608,7 @@ version = "0.41.2"
 
 [[package]]
 name = "bv_plugin_manifest"
-version = "0.41.4"
+version = "0.41.5"
 dependencies = [
  "bv_plugin_surface",
  "serde",

@@ -56,7 +56,7 @@ pub fn check_tls_mode(mode: TlsMode) -> Result<(), ConnectError> {
             "SQL Server sessions need TLS (`require`, `verify-ca` or `verify-full`): SQL authentication sends a \
              reversibly obfuscated password",
         )),
-        TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull => Ok(()),
+        TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull | TlsMode::Pinned => Ok(()),
     }
 }
 

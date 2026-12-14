@@ -103,12 +103,28 @@ pub struct Verdict {
 }
 
 /// A database login the host released. The password is zeroized on drop,
-/// redacted from `Debug`, and lives only until the connection is open.
+/// redacted from `Debug`, and lives only until the connection is open. On a
+/// relayed release (ABI 1.6, `relay` set) it is the Rustion ticket under the
+/// relay's login, never the database password.
 pub struct Credential {
     pub secret_id: String,
     pub endpoint: String,
     pub username: String,
     pub password: Zeroizing<String>,
+    pub relay: Option<RelayTarget>,
+}
+
+/// The Rustion SQL relay a relayed session dials instead of the database
+/// (features/sql-browser.md §6.6). Nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayTarget {
+    pub host: String,
+    pub port: u16,
+    /// `Pinned` (the instance certificate) or `VerifyFull` by name.
+    pub tls: crate::profile::Tls,
+    pub session_id: String,
+    pub bastion_id: String,
+    pub recording_id: String,
 }
 
 impl std::fmt::Debug for Credential {
@@ -118,6 +134,7 @@ impl std::fmt::Debug for Credential {
             .field("endpoint", &self.endpoint)
             .field("username", &self.username)
             .field("password", &"<redacted>")
+            .field("relay", &self.relay)
             .finish()
     }
 }
@@ -133,8 +150,16 @@ pub trait Host {
     /// host's denial store.
     fn sql_authorize(&self, resource: &str, checks: &[Check]) -> Result<Vec<Verdict>, HostError>;
     /// `resource_sql_credential`: the profile's login, released under the
-    /// endpoint binding and audited by the host.
-    fn sql_credential(&self, resource: &str, profile: &str, session_ref: &str) -> Result<Credential, HostError>;
+    /// endpoint binding and audited by the host, or a Rustion relay ticket
+    /// when the profile's transport is `rustion-required`. `catalog` is the
+    /// database the session opens (sealed for the relay).
+    fn sql_credential(
+        &self,
+        resource: &str,
+        profile: &str,
+        session_ref: &str,
+        catalog: &str,
+    ) -> Result<Credential, HostError>;
     /// `connect_ticket_redeem`: `Ok(true)` when a ticket was burnt. With
     /// `action` (§8.3, a canonical comma-separated `sql_*` set) the host
     /// demands a step-up ticket minted for exactly that action; without it,
@@ -182,8 +207,14 @@ impl Host for ClampedHost<'_> {
         }
         Ok(verdicts)
     }
-    fn sql_credential(&self, resource: &str, profile: &str, session_ref: &str) -> Result<Credential, HostError> {
-        self.inner.sql_credential(resource, profile, session_ref)
+    fn sql_credential(
+        &self,
+        resource: &str,
+        profile: &str,
+        session_ref: &str,
+        catalog: &str,
+    ) -> Result<Credential, HostError> {
+        self.inner.sql_credential(resource, profile, session_ref, catalog)
     }
     fn ticket_redeem(
         &self,
@@ -214,6 +245,27 @@ impl Host for ClampedHost<'_> {
     }
 }
 
+/// The SDK's relay block as the drivers dial it.
+fn relay_target(r: bastion_plugin_sdk::process::SqlRelay) -> RelayTarget {
+    use crate::profile::{Tls, TlsMode};
+    let tls = match r.tls {
+        bastion_plugin_sdk::process::SqlRelayTls::Pinned { cert_pem } => {
+            Tls { mode: TlsMode::Pinned, server_name: None, ca_pem: Some(cert_pem) }
+        }
+        bastion_plugin_sdk::process::SqlRelayTls::VerifyFull { server_name } => {
+            Tls { mode: TlsMode::VerifyFull, server_name: Some(server_name), ca_pem: None }
+        }
+    };
+    RelayTarget {
+        host: r.host,
+        port: r.port,
+        tls,
+        session_id: r.session_id,
+        bastion_id: r.bastion_id,
+        recording_id: r.recording_id,
+    }
+}
+
 /// The production host: the SDK's typed wrappers over the invocation.
 pub struct ProcessHostAdapter<'a> {
     pub inv: &'a Invocation,
@@ -239,10 +291,16 @@ impl Host for ProcessHostAdapter<'_> {
             .collect())
     }
 
-    fn sql_credential(&self, resource: &str, profile: &str, session_ref: &str) -> Result<Credential, HostError> {
-        let c = self.inv.host().resource_sql_credential(resource, profile, session_ref)?;
-        let bastion_plugin_sdk::process::SqlCredential { secret_id, endpoint, username, password, .. } = c;
-        Ok(Credential { secret_id, endpoint, username, password })
+    fn sql_credential(
+        &self,
+        resource: &str,
+        profile: &str,
+        session_ref: &str,
+        catalog: &str,
+    ) -> Result<Credential, HostError> {
+        let c = self.inv.host().resource_sql_credential_for_catalog(resource, profile, session_ref, catalog)?;
+        let bastion_plugin_sdk::process::SqlCredential { secret_id, endpoint, username, password, relay, .. } = c;
+        Ok(Credential { secret_id, endpoint, username, password, relay: relay.map(relay_target) })
     }
 
     fn ticket_redeem(

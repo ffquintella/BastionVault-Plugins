@@ -53,6 +53,9 @@ pub enum TlsMode {
     VerifyCa,
     Require,
     Disable,
+    /// The Rustion SQL relay's listener (§6.6): exactly the certificate in
+    /// `ca_pem`. Only the host's relay reply sets it; never a profile.
+    Pinned,
 }
 
 impl TlsMode {
@@ -62,6 +65,7 @@ impl TlsMode {
             "verify-ca" => Some(Self::VerifyCa),
             "require" => Some(Self::Require),
             "disable" => Some(Self::Disable),
+            // `pinned` is the relay's, never a profile's.
             _ => None,
         }
     }
@@ -72,6 +76,7 @@ impl TlsMode {
             Self::VerifyCa => "verify-ca",
             Self::Require => "require",
             Self::Disable => "disable",
+            Self::Pinned => "pinned",
         }
     }
 

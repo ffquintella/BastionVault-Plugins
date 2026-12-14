@@ -25,7 +25,7 @@ use crate::journal::{self, Record};
 use crate::mssql::conn::MsConn;
 use crate::mysql::conn::MyConn;
 use crate::oracle::conn::OraConn;
-use crate::profile::{self, Enforcement, Selection, Target, TlsMode};
+use crate::profile::{self, Enforcement, Profile, Selection, Target, TlsMode};
 use crate::run::{self, Run, RunLimits, RunStatus, ScriptInfo, StatementResult};
 use crate::tls::RootSource;
 use crate::wire::TxStatus;
@@ -51,6 +51,67 @@ pub struct SessionInfo {
     /// The profile's `step_up` list at open (§8.3): a request that uses one
     /// of these capabilities needs a fresh ticket bound to that action.
     pub step_up: BTreeSet<&'static str>,
+    /// The Rustion relay session this one goes through (§6.6), if any.
+    pub relay: Option<RelayInfo>,
+}
+
+/// The audit join keys of a relayed session (never the ticket).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayInfo {
+    pub bastion_id: String,
+    pub rustion_session_id: String,
+    pub recording_id: String,
+}
+
+impl From<&crate::host::RelayTarget> for RelayInfo {
+    fn from(r: &crate::host::RelayTarget) -> Self {
+        Self {
+            bastion_id: r.bastion_id.clone(),
+            rustion_session_id: r.session_id.clone(),
+            recording_id: r.recording_id.clone(),
+        }
+    }
+}
+
+impl RelayInfo {
+    /// `transport` on every session event, and the relay's join keys.
+    pub fn stamp(relay: Option<&RelayInfo>, ev: &mut Value) {
+        match relay {
+            None => ev["transport"] = json!("direct"),
+            Some(r) => {
+                ev["transport"] = json!("rustion");
+                ev["bastion_id"] = json!(r.bastion_id);
+                ev["rustion_session_id"] = json!(r.rustion_session_id);
+                ev["recording_id"] = json!(r.recording_id);
+            }
+        }
+    }
+}
+
+/// The profile a relayed session dials: the relay's listener and TLS, the
+/// session's own ceiling and catalog. Refused unless the release names the
+/// profile's own endpoint and the engine is one the relay serves.
+pub(crate) fn relay_dial_profile(
+    engine: Engine,
+    p: &Profile,
+    credential: &crate::host::Credential,
+    r: &crate::host::RelayTarget,
+) -> Result<Profile, ApiError> {
+    if engine == Engine::Oracle {
+        return Err(ApiError::refused("rustion_sql_unavailable", "Oracle sessions are not relayed through Rustion"));
+    }
+    if credential.endpoint != p.endpoint {
+        return Err(ApiError::refused(
+            "endpoint_mismatch",
+            "the relayed release names another endpoint than the profile's",
+        ));
+    }
+    if r.host.is_empty() || r.port == 0 || !r.tls.mode.encrypted() {
+        return Err(ApiError::refused("rustion_sql_rejected", "the relay names no listener or no TLS for it"));
+    }
+    let endpoint =
+        if r.host.contains(':') { format!("[{}]:{}", r.host, r.port) } else { format!("{}:{}", r.host, r.port) };
+    Ok(Profile { endpoint, host: r.host.clone(), port: r.port, instance: None, tls: r.tls.clone(), ..p.clone() })
 }
 
 struct State {
@@ -115,7 +176,9 @@ impl Session {
     }
 
     fn event(&self, name: &str) -> Value {
-        audit::base(name, &self.id, &self.resource, &self.profile, self.info.db_enforced)
+        let mut ev = audit::base(name, &self.id, &self.resource, &self.profile, self.info.db_enforced);
+        RelayInfo::stamp(self.info.relay.as_ref(), &mut ev);
+        ev
     }
 
     pub fn status(&self) -> Value {
@@ -424,11 +487,23 @@ fn open_reserved(
         .or_else(|| p.catalog.clone())
         .ok_or_else(|| ApiError::bad_request("the profile names no database; pass `catalog`"))?;
     let id = ids::session_id(&cx.reg.instance).ok_or_else(|| ApiError::internal("no randomness"))?;
-    let credential = cx.host.sql_credential(&target.resource, &p.id, &id)?;
+    let mut credential = cx.host.sql_credential(&target.resource, &p.id, &id, &catalog)?;
+    // A relayed release (ABI 1.6, §6.6): the session dials the Rustion
+    // relay with the ticket; the bastion opens the database itself.
+    let relay = credential.relay.take();
+    let relay_profile = match &relay {
+        None => None,
+        Some(r) => Some(relay_dial_profile(engine, p, &credential, r)?),
+    };
+    if let Some(rp) = &relay_profile {
+        // The drivers check the credential against the profile they dial.
+        credential.endpoint = rp.endpoint.clone();
+    }
+    let relay_info = relay.as_ref().map(RelayInfo::from);
 
     let spec = ConnectSpec {
         session_id: &id,
-        profile: p,
+        profile: relay_profile.as_ref().unwrap_or(p),
         catalog: &catalog,
         read_only: selection.read_only,
         statement_timeout: Duration::from_secs(cx.cfg.run_timeout_secs),
@@ -440,6 +515,7 @@ fn open_reserved(
     };
     let refused = |e: crate::driver::ConnectError| {
         let mut ev = audit::base("dbms.session.open", &id, &target.resource, &p.id, selection.db_enforced);
+        RelayInfo::stamp(relay_info.as_ref(), &mut ev);
         ev["outcome"] = json!("failed");
         ev["reason"] = json!(e.code);
         let _ = cx.host.audit(ev);
@@ -461,7 +537,9 @@ fn open_reserved(
             (DbConn::My(conn), setup)
         }
         Engine::MsSql => {
-            let instance = p.instance.as_deref();
+            // On the relay the bastion was sealed the instance and checks it
+            // upstream; the relay leg has none to confirm.
+            let instance = if relay.is_some() { None } else { p.instance.as_deref() };
             let conn = Arc::new(cx.rt.block_on(MsConn::connect(spec, credential, instance)).map_err(refused)?);
             // SQL Server has no read-only session guard (§5.3): the ceiling
             // is the only database-side control.
@@ -500,6 +578,7 @@ fn open_reserved(
         tls_mode: p.tls.mode,
         database_read_only,
         step_up: p.step_up.clone(),
+        relay: relay_info,
     };
     let ns = if target.namespace.is_empty() { caller.namespace.clone() } else { target.namespace.clone() };
     let mut record = Record::new(owner, &id, &target.resource, &p.id, opened_ms, &ns);
@@ -539,7 +618,6 @@ fn open_reserved(
     ev["server_version"] = json!(session.info.server_version);
     ev["enforcement"] = json!(session.info.enforcement.as_str());
     ev["read_only"] = json!(session.info.read_only);
-    ev["transport"] = json!("direct");
     ev["tls_mode"] = json!(session.info.tls_mode.as_str());
     ev["step_up"] = json!(profile::canonical_action(&session.info.step_up));
     let _ = cx.host.audit(ev);

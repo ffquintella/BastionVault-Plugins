@@ -8,7 +8,7 @@ name        = "dbms-management"
 version     = "0.1.1"
 plugin_type = "sql-browser"
 runtime     = "process"
-abi_version = "1.4"
+abi_version = "1.6"
 
 # Filled in by the host on registration.
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -29,6 +29,8 @@ storage_prefix  = "dbms/"
 # resource_sql_target / _authorize / connect_ticket_redeem (grant `sql-gate`).
 sql_gate        = true
 # resource_sql_credential (grant `resource-credentials`, pinned to this block).
+# ABI 1.6: on a `rustion-required` profile the host answers with a Rustion
+# SQL relay ticket instead of the login (features/sql-browser.md §6.6).
 resource_credentials = ["sql"]
 # The GUI renders its SQL workspace against this plugin's mounts (§10).
 sql_console     = true

@@ -722,7 +722,13 @@ mod tests {
                 })
                 .collect())
         }
-        fn sql_credential(&self, _: &str, _: &str, _: &str) -> Result<crate::host::Credential, crate::host::HostError> {
+        fn sql_credential(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::host::Credential, crate::host::HostError> {
             unreachable!()
         }
         fn ticket_redeem(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<bool, crate::host::HostError> {

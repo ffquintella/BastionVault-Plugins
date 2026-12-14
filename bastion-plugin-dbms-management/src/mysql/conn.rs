@@ -150,7 +150,7 @@ pub fn check_tls_mode(mode: TlsMode) -> Result<(), ConnectError> {
             "`verify-ca` is not available for MySQL and MariaDB: the driver cannot check the chain without the \
              name. Use `verify-full` (set `tls.server_name` to the certificate's name) or `require`",
         )),
-        TlsMode::Require | TlsMode::VerifyFull => Ok(()),
+        TlsMode::Require | TlsMode::VerifyFull | TlsMode::Pinned => Ok(()),
     }
 }
 
@@ -164,6 +164,18 @@ fn ssl_opts(tls: &Tls, host: &str, roots: RootSource) -> Result<SslOpts, Connect
         // verified (the driver's verifier delegates them to webpki).
         TlsMode::Require => {
             Ok(SslOpts::default().with_danger_accept_invalid_certs(true).with_danger_tls_hostname_override(Some(name)))
+        }
+        // The Rustion relay's listener (§6.6). The driver takes no custom
+        // verifier, so the pinned certificate is the only trust anchor and
+        // the name is not checked: only that certificate (or one it signed)
+        // verifies, and a pin webpki cannot use as an anchor fails closed.
+        TlsMode::Pinned => {
+            let pinned = crate::tls::pinned_cert(tls).map_err(|m| ConnectError::new("tls_config", m))?;
+            Ok(SslOpts::default()
+                .with_root_certs(vec![pinned.as_ref().to_vec().into()])
+                .with_disable_built_in_roots(true)
+                .with_danger_skip_domain_validation(true)
+                .with_danger_tls_hostname_override(Some(name)))
         }
         TlsMode::VerifyFull => {
             let certs: Vec<CertificateDer<'static>> = match &tls.ca_pem {

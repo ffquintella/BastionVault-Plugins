@@ -72,6 +72,13 @@ pub fn client_config(tls: &Tls, system: RootSource) -> Result<Option<Arc<ClientC
         TlsMode::Require => {
             builder.dangerous().with_custom_certificate_verifier(Arc::new(EncryptOnly(provider))).with_no_client_auth()
         }
+        TlsMode::Pinned => {
+            let pinned = pinned_cert(tls)?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedLeaf { pinned, provider }))
+                .with_no_client_auth()
+        }
     };
     Ok(Some(Arc::new(config)))
 }
@@ -126,6 +133,66 @@ impl ServerCertVerifier for ChainOnly {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.supported_verify_schemes()
+    }
+}
+
+/// The one certificate a `pinned` connection accepts, from `ca_pem`.
+pub fn pinned_cert(tls: &Tls) -> Result<CertificateDer<'static>, String> {
+    let pem = tls.ca_pem.as_deref().ok_or("the relay names no pinned certificate")?;
+    let mut certs = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "the relay's pinned certificate is not PEM".to_string())?;
+    match certs.len() {
+        1 => Ok(certs.remove(0)),
+        _ => Err("the relay must pin exactly one certificate".into()),
+    }
+}
+
+/// `pinned` (the Rustion SQL relay, §6.6): the server must present exactly
+/// the pinned certificate; the ticket is a bearer credential, so nothing
+/// else is accepted. The handshake signatures are still verified.
+#[derive(Debug)]
+struct PinnedLeaf {
+    pinned: CertificateDer<'static>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedLeaf {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.pinned.as_ref() {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(m, c, d, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(m, c, d, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -292,6 +359,32 @@ mod tests {
         rt().block_on(async {
             handshake(TlsMode::Require, "db.internal", "anything.example", false).await.unwrap();
         });
+    }
+
+    /// The Rustion relay's `pinned` mode (§6.6): exactly the pinned
+    /// certificate, whatever name is dialled; another certificate, no pin,
+    /// or a bundle of several is refused. A profile can never ask for it.
+    #[test]
+    fn pinned_accepts_exactly_the_pinned_certificate() {
+        rt().block_on(async {
+            handshake(TlsMode::Pinned, "relay.internal", "10.9.9.9", true).await.unwrap();
+            assert!(handshake(TlsMode::Pinned, "relay.internal", "relay.internal", false).await.is_err());
+            let (acceptor, _) = server_for("relay.internal");
+            let (_, other_pem) = server_for("relay.internal");
+            let tls = Tls { mode: TlsMode::Pinned, server_name: None, ca_pem: Some(other_pem.clone()) };
+            let config = client_config(&tls, unrelated_roots).unwrap().unwrap();
+            let connect =
+                RustlsConnect { config, name: server_name(&tls, "relay.internal").unwrap(), wire: Wire::new(true) };
+            let (client_io, server_io) = tokio::io::duplex(1 << 16);
+            let (client, _server) = tokio::join!(
+                TlsConnect::<tokio::io::DuplexStream>::connect(connect, client_io),
+                acceptor.accept(server_io)
+            );
+            assert!(client.is_err(), "a certificate other than the pinned one is refused");
+            let two = Tls { ca_pem: Some(format!("{other_pem}{other_pem}")), ..tls };
+            assert!(client_config(&two, unrelated_roots).is_err(), "exactly one pinned certificate");
+        });
+        assert_eq!(TlsMode::parse("pinned"), None, "only the host's relay reply sets it");
     }
 
     #[test]

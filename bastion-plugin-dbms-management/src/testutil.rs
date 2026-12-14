@@ -32,7 +32,15 @@ pub struct MockHost {
     pub authorized: Mutex<Vec<Vec<Check>>>,
     /// Per-profile logins `(endpoint, username, password)`, for live tests.
     pub creds: Mutex<BTreeMap<String, (String, String, String)>>,
+    /// When set, every release is relayed (ABI 1.6): the ticket
+    /// [`RELAY_TICKET`] under `bv-ticket`, and this relay to dial.
+    pub relay: Mutex<Option<crate::host::RelayTarget>>,
+    /// The catalog each release asked for.
+    pub catalogs: Mutex<Vec<String>>,
 }
+
+/// The ticket a relayed mock release hands out.
+pub const RELAY_TICKET: &str = "tkt_relay-0123456789abcdef";
 
 impl MockHost {
     pub fn new(target: Value) -> Arc<Self> {
@@ -48,6 +56,8 @@ impl MockHost {
             calls: Mutex::new(Vec::new()),
             authorized: Mutex::new(Vec::new()),
             creds: Mutex::new(BTreeMap::new()),
+            relay: Mutex::new(None),
+            catalogs: Mutex::new(Vec::new()),
         })
     }
 
@@ -115,8 +125,15 @@ impl Host for MockHost {
             .collect())
     }
 
-    fn sql_credential(&self, _resource: &str, profile: &str, session_ref: &str) -> Result<Credential, HostError> {
+    fn sql_credential(
+        &self,
+        _resource: &str,
+        profile: &str,
+        session_ref: &str,
+        catalog: &str,
+    ) -> Result<Credential, HostError> {
         self.calls.lock().unwrap().push("resource_sql_credential".into());
+        self.catalogs.lock().unwrap().push(catalog.to_string());
         assert!(crate::ids::instance_of(session_ref).is_some(), "the session ref is the session id");
         if let Some((endpoint, username, password)) = self.creds.lock().unwrap().get(profile).cloned() {
             return Ok(Credential {
@@ -124,10 +141,26 @@ impl Host for MockHost {
                 endpoint,
                 username,
                 password: Zeroizing::new(password),
+                relay: None,
             });
         }
         let (endpoint, username) = self.credential.lock().unwrap().clone()?;
-        Ok(Credential { secret_id: "s".into(), endpoint, username, password: Zeroizing::new(PASSWORD.into()) })
+        if let Some(relay) = self.relay.lock().unwrap().clone() {
+            return Ok(Credential {
+                secret_id: "s".into(),
+                endpoint,
+                username: "bv-ticket".into(),
+                password: Zeroizing::new(RELAY_TICKET.into()),
+                relay: Some(relay),
+            });
+        }
+        Ok(Credential {
+            secret_id: "s".into(),
+            endpoint,
+            username,
+            password: Zeroizing::new(PASSWORD.into()),
+            relay: None,
+        })
     }
 
     fn ticket_redeem(

@@ -55,6 +55,8 @@ pub fn check_tls_mode(mode: TlsMode) -> Result<(), ConnectError> {
             "Oracle sessions need TCPS (`require`, `verify-ca` or `verify-full`)",
         )),
         TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull => Ok(()),
+        // The Rustion relay does not serve Oracle; a pin never reaches here.
+        TlsMode::Pinned => Err(ConnectError::new("tls_config", "Oracle sessions are not relayed through Rustion")),
     }
 }
 
